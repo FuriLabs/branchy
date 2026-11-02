@@ -1,14 +1,19 @@
-from asyncio import create_task
+import asyncio
+from aiohttp import ClientSession
+from concurrent.futures import ThreadPoolExecutor
+from gi.repository import GLib
 from collections import OrderedDict
 from typing import Dict, Tuple
 
+import gi
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
 from gi.repository import Gtk, Adw
 
 from .repository import Repository
 from .ui import setup_window, setup_header_bar, setup_content, update_ui, setup_progress_dialog
-from .sys import refresh_branches, apply_changes, get_installed_package_versions
-from .utils import show_toast, show_results
-from sys import exit
+from .sys import apply_changes, get_installed_package_versions, parse_branches, get_enabled_branches
+from .utils import show_results, BRANCH_LIST_URL
 
 
 class BranchyApp(Adw.Application):
@@ -22,6 +27,8 @@ class BranchyApp(Adw.Application):
         self.installed_versions: Dict[str, str] = {}
         self.had_stale_branches = False
         self.showed_stale_warning = False
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.win = None
 
     def clear(self):
         self.repositories.clear()
@@ -33,39 +40,66 @@ class BranchyApp(Adw.Application):
 
     def do_activate(self):
         self.win = setup_window(self)
-        self.win.connect('close-request', lambda _: exit(0))
         self.header_bar, self.search_entry, self.apply_button = setup_header_bar(self)
         self.content_box, self.scrolled, self.spinner = setup_content(self)
 
-        create_task(self.refresh_branches())
+        self.refresh_branches()
         self.win.present()
 
-    async def refresh_branches(self):
+    def run_background(self, work, finished):
+        future = self.executor.submit(work)
+
+        def completed(future):
+            GLib.idle_add(finished, future)
+
+        future.add_done_callback(completed)
+
+    def refresh_branches(self):
         self.show_loading_screen()
         self.clear()
 
-        try:
-            self.installed_versions = await get_installed_package_versions()
-            await refresh_branches(self)
-            self.update_ui()
-            if self.had_stale_branches and not self.showed_stale_warning:
-                dialog = Adw.MessageDialog(
-                    transient_for=self.win,
-                    heading="Stale Branches Detected",
-                    body="Your previous Branchy configuration contains branches that no longer exist or are no longer compatible. Branchy will automatically remove them next time you apply changes in order to avoid compatibility issues. Do you want Branchy to clean them up now?",
-                )
+        def work():
+            return asyncio.run(get_installed_package_versions()), asyncio.run(self.fetch_branch_data())
 
-                dialog.add_response("cancel", "Nah")
-                dialog.add_response("install", "Get ’em off me!")
-                dialog.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+        def finished(future):
+            try:
+                installed_versions, data = future.result()
+                self.installed_versions = installed_versions
+                parse_branches(self, data)
+                self.enabled_branches = get_enabled_branches(self)
+                self.initial_branches = self.enabled_branches.copy()
+                new_enabled_branches = self.enabled_branches.copy()
+                for repo, branch in self.enabled_branches.items():
+                    if repo not in self.repositories or branch not in (x.name for x in self.repositories[repo].branches):
+                        self.had_stale_branches = True
+                        new_enabled_branches.pop(repo)
+                self.enabled_branches = new_enabled_branches
+                self.update_ui()
+                if self.had_stale_branches and not self.showed_stale_warning:
+                    dialog = Adw.MessageDialog(
+                        transient_for=self.win,
+                        heading="Stale Branches Detected",
+                        body="Your previous Branchy configuration contains branches that no longer exist or are no longer compatible. Branchy will automatically remove them next time you apply changes in order to avoid compatibility issues. Do you want Branchy to clean them up now?",
+                    )
+                    dialog.add_response("cancel", "Nah")
+                    dialog.add_response("install", "Get ’em off me!")
+                    dialog.set_response_appearance("install", Adw.ResponseAppearance.SUGGESTED)
+                    dialog.connect('response', self.on_apply_response)
+                    dialog.present()
+                    self.showed_stale_warning = True
+            except Exception as e:
+                self.hide_loading_screen()
+                self.show_results("Uh oh", f"Error refreshing branches: {str(e)}")
+            return False
 
-                dialog.connect('response', self.on_apply_response)
-                dialog.present()
+        self.run_background(work, finished)
 
-                self.showed_stale_warning = True
-
-        except Exception as e:
-            self.show_results("Uh oh", f"Error refreshing branches: {str(e)}")
+    async def fetch_branch_data(self):
+        async with ClientSession() as session:
+            async with session.get(BRANCH_LIST_URL) as response:
+                if response.status != 200:
+                    raise Exception(f"Failed to fetch branches: HTTP {response.status}")
+                return await response.text()
 
     def update_ui(self):
         update_ui(self)
@@ -96,7 +130,7 @@ class BranchyApp(Adw.Application):
 
     def on_apply_clicked(self, button):
         affected_packages = self.get_affected_packages()
-        
+
         dialog = Adw.MessageDialog(
             transient_for=self.win,
             heading="Apply Branches?",
@@ -113,29 +147,40 @@ class BranchyApp(Adw.Application):
 
     def on_apply_response(self, dialog, response_id):
         if response_id == "update":
-            create_task(self.apply_changes())
+            self.apply_changes()
         elif response_id == "install":
-            create_task(self.apply_changes(also_install=True))
+            self.apply_changes()
 
-    async def apply_changes(self, also_install=False):
+    def apply_changes(self):
         dialog, title, terminal, close_button = setup_progress_dialog(self, "Workin’ on it…")
         buff = terminal.get_buffer()
         dialog.present()
 
         def append_to_terminal(line):
-            buff.insert_at_cursor(line.decode('utf-8'))
+            if isinstance(line, bytes):
+                line = line.decode('utf-8', errors='replace')
+            buff.insert_at_cursor(line)
             terminal.scroll_to_mark(buff.get_insert(), 0.0, False, 0.0, 1.0)
+            return False
 
-        try:
-            await apply_changes(self, output_stream_callback=append_to_terminal)
-            title.set_text("Everything went well!")
-            await self.refresh_branches()
-        except Exception as e:
-            print(e)
-            title.set_text("Uh oh!")
-            append_to_terminal(f"\n\nError applying changes: {str(e)}")
-        finally:
-            close_button.set_sensitive(True)
+        def work():
+            def output(line):
+                GLib.idle_add(append_to_terminal, line)
+            asyncio.run(apply_changes(self, output_stream_callback=output))
+
+        def finished(future):
+            try:
+                future.result()
+                title.set_text("Everything went well!")
+                self.refresh_branches()
+            except Exception as e:
+                title.set_text("Uh oh!")
+                append_to_terminal(f"\\n\\nError applying changes: {str(e)}")
+            finally:
+                close_button.set_sensitive(True)
+            return False
+
+        self.run_background(work, finished)
 
     def show_loading_screen(self):
         self.scrolled.set_child(self.spinner)
@@ -265,5 +310,4 @@ class BranchyApp(Adw.Application):
 
         self.apply_button.set_sensitive(bool(self.changed_branches))
 
-    show_toast = show_toast
     show_results = show_results

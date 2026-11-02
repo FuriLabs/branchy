@@ -1,5 +1,4 @@
 from asyncio import create_subprocess_exec, subprocess
-from aiohttp import ClientSession as HttpClientSession
 from os import listdir, path, unlink, environ
 from re import search
 from typing import Dict
@@ -7,31 +6,7 @@ from collections import OrderedDict
 from datetime import datetime
 
 from .repository import Repository, Branch
-from .utils import validate_branch_data, SOURCES_DIR, BRANCH_LIST_URL, LEGACY_ENABLED_BRANCHES_NAME, ENABLED_BRANCHES_NAME, CODENAME, DEB_URL_TEMPLATE, SOURCES_TEMPLATE, REPO_SIGNATURE_KEY
-
-
-async def refresh_branches(app):
-    app.clear()
-
-    async with HttpClientSession() as session:
-        async with session.get(BRANCH_LIST_URL) as response:
-            if response.status == 200:
-                data = await response.text()
-                parse_branches(app, data)
-            else:
-                raise Exception(f"Failed to fetch branches: HTTP {response.status}")
-
-    app.enabled_branches = get_enabled_branches(app)
-    app.initial_branches = app.enabled_branches.copy()
-
-    # If there are branches that we had enabled that no longer exist, disable them
-    new_enabled_branches = app.enabled_branches.copy()
-    for repo, branch in app.enabled_branches.items():
-        if repo not in app.repositories or branch not in (x.name for x in app.repositories[repo].branches):
-            app.had_stale_branches = True
-            new_enabled_branches.pop(repo)
-
-    app.enabled_branches = new_enabled_branches
+from .utils import validate_branch_data, SOURCES_DIR, LEGACY_ENABLED_BRANCHES_NAME, ENABLED_BRANCHES_NAME, CODENAME, DEB_URL_TEMPLATE, SOURCES_TEMPLATE, REPO_SIGNATURE_KEY
 
 
 def parse_branches(app, data: str):

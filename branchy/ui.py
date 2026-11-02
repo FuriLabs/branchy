@@ -1,4 +1,3 @@
-from asyncio import create_task
 from gi.repository import Gtk, Adw
 from .utils import get_time_ago
 
@@ -28,7 +27,7 @@ def setup_header_bar(app):
     app.toolbar_view.add_top_bar(adw_header_bar)
 
     refresh_button = Gtk.Button(icon_name='view-refresh-symbolic')
-    refresh_button.connect('clicked', lambda _: create_task(app.refresh_branches()))
+    refresh_button.connect('clicked', lambda _: app.refresh_branches())
     header_bar.append(refresh_button)
 
     search_entry = Gtk.SearchEntry(placeholder_text="Just type...")

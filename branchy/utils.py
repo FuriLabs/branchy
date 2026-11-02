@@ -36,11 +36,6 @@ def validate_branch_data(repo: str, branch: str, packages: list[str], version: s
         raise ValueError(f"Invalid package names: {' '.join(packages)}")
 
 
-def show_toast(self, message):
-    toast = Adw.Toast(title=message)
-    self.toast_overlay.add_toast(toast)
-
-
 def show_results(self, title, results):
     dialog = Adw.MessageDialog(
         transient_for=self.win,
